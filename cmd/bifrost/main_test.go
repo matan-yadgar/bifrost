@@ -59,6 +59,15 @@ func TestWithoutPRManagerTokens(t *testing.T) {
 	}
 }
 
+func TestRestartUIArgumentsKeepConfigPath(t *testing.T) {
+	t.Parallel()
+	arguments := restartUIArguments("/Users/test/.local/bin/bifrost", "/Users/test/.config/bifrost/config.json")
+	want := []string{"/Users/test/.local/bin/bifrost", "-config", "/Users/test/.config/bifrost/config.json", "-ui"}
+	if strings.Join(arguments, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("restart arguments = %#v, want %#v", arguments, want)
+	}
+}
+
 func TestControlUIShowsConfigLogsAndControlsPoller(t *testing.T) {
 	directory := t.TempDir()
 	configPath := filepath.Join(directory, "config.json")
@@ -93,7 +102,8 @@ func TestControlUIShowsConfigLogsAndControlsPoller(t *testing.T) {
 		setReviewComments:     func(enabled bool) { reviewCommentsEnabled = enabled },
 		ciMonitoringEnabled:   func() bool { return ciMonitoringEnabled },
 		setCIMonitoring:       func(enabled bool) { ciMonitoringEnabled = enabled },
-		rebuild: func() error {
+		rebuild: func(progress func(string)) error {
+			progress(stageRebuilding)
 			rebuildRequested <- struct{}{}
 			return nil
 		},
@@ -307,27 +317,6 @@ func TestControlUIShowsConfigLogsAndControlsPoller(t *testing.T) {
 		t.Fatalf("saved config = %s", updatedConfig)
 	}
 
-	request, err = http.NewRequest(http.MethodPost, server.URL+"/api/restart", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("X-Bifrost-Token", ui.token)
-	response, err = http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := response.Body.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("restart status = %d", response.StatusCode)
-	}
-	select {
-	case <-restartRequested:
-	case <-time.After(time.Second):
-		t.Fatal("restart was not requested")
-	}
-
 	request, err = http.NewRequest(http.MethodPost, server.URL+"/api/rebuild-restart", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +381,7 @@ func TestControlUIRebuildFailureKeepsPollerActive(t *testing.T) {
 		},
 		reviewCommentsEnabled: func() bool { return true },
 		ciMonitoringEnabled:   func() bool { return true },
-		rebuild: func() error {
+		rebuild: func(func(string)) error {
 			return errors.New("build failed")
 		},
 		restart: func() {
@@ -423,7 +412,7 @@ func TestControlUIRebuildFailureKeepsPollerActive(t *testing.T) {
 	for {
 		status := ui.status()
 		if status.LastError != "" {
-			if !status.Active || status.Rebuilding {
+			if !status.Active || status.Rebuilding || status.Stage != "" {
 				t.Fatalf("status after failed rebuild = %#v", status)
 			}
 			if !strings.Contains(status.LastError, "build failed") {
@@ -447,6 +436,110 @@ func TestControlUIRebuildFailureKeepsPollerActive(t *testing.T) {
 	}
 }
 
+func TestControlUIRestartBlocksRebuild(t *testing.T) {
+	restartRequested := make(chan struct{}, 1)
+	rebuildRequested := make(chan struct{}, 1)
+	ui := &controlUI{
+		logger:     log.New(io.Discard, "", 0),
+		token:      "test-token",
+		instanceID: "test-instance",
+		prManagerStatus: func() prmanager.Status {
+			return prmanager.Status{}
+		},
+		reviewCommentsEnabled: func() bool { return false },
+		ciMonitoringEnabled:   func() bool { return false },
+		rebuild: func(func(string)) error {
+			rebuildRequested <- struct{}{}
+			return nil
+		},
+		restart: func() {
+			restartRequested <- struct{}{}
+		},
+		active: true,
+	}
+	server := httptest.NewServer(ui.handler())
+	defer server.Close()
+
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/api/restart", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Bifrost-Token", ui.token)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status controlUIStatus
+	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || status.Stage != stageRestarting || status.InstanceID != "test-instance" {
+		t.Fatalf("restart status = %#v", status)
+	}
+	select {
+	case <-restartRequested:
+	case <-time.After(time.Second):
+		t.Fatal("restart was not requested")
+	}
+
+	ui.rebuildAndRestart()
+	select {
+	case <-rebuildRequested:
+		t.Fatal("rebuild started after restart request")
+	default:
+	}
+}
+
+func TestControlUIReportsRebuildProgress(t *testing.T) {
+	rebuildStarted := make(chan struct{})
+	finishRebuild := make(chan struct{})
+	restartRequested := make(chan struct{}, 1)
+	ui := &controlUI{
+		logger: log.New(io.Discard, "", 0),
+		prManagerStatus: func() prmanager.Status {
+			return prmanager.Status{}
+		},
+		reviewCommentsEnabled: func() bool { return false },
+		ciMonitoringEnabled:   func() bool { return false },
+		rebuild: func(progress func(string)) error {
+			progress(stageRebuilding)
+			close(rebuildStarted)
+			<-finishRebuild
+			return nil
+		},
+		restart: func() {
+			restartRequested <- struct{}{}
+		},
+		active: true,
+	}
+
+	ui.rebuildAndRestart()
+	select {
+	case <-rebuildStarted:
+	case <-time.After(time.Second):
+		t.Fatal("rebuild did not start")
+	}
+	status := ui.status()
+	if !status.Rebuilding || status.Stage != stageRebuilding {
+		t.Fatalf("rebuild status = %#v", status)
+	}
+	if ui.requestRestart() {
+		t.Fatal("restart was accepted while rebuilding")
+	}
+	close(finishRebuild)
+	select {
+	case <-restartRequested:
+	case <-time.After(time.Second):
+		t.Fatal("restart was not requested")
+	}
+	if got := ui.status().Stage; got != stageRestarting {
+		t.Fatalf("restart stage = %q", got)
+	}
+}
+
 func TestUpdateAndRebuildInstalledBinaryStopsWhenGitPullFails(t *testing.T) {
 	directory := t.TempDir()
 	binDirectory := filepath.Join(directory, "bin")
@@ -462,7 +555,7 @@ func TestUpdateAndRebuildInstalledBinaryStopsWhenGitPullFails(t *testing.T) {
 	t.Setenv("PATH", binDirectory+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("BIFROST_TEST_GIT_ARGUMENTS", argumentsPath)
 
-	err := updateAndRebuildInstalledBinary(directory, filepath.Join(directory, "bifrost"))
+	err := updateAndRebuildInstalledBinary(directory, filepath.Join(directory, "bifrost"), nil)
 	if err == nil || !strings.Contains(err.Error(), "update Bifrost checkout") || !strings.Contains(err.Error(), "cannot fast-forward") {
 		t.Fatalf("error = %v", err)
 	}

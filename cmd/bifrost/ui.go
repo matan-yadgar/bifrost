@@ -22,12 +22,18 @@ import (
 	"github.com/matan-yadgar/bifrost/internal/prmanager"
 )
 
-const controlUIAddress = "127.0.0.1:7420"
+const (
+	controlUIAddress = "127.0.0.1:7420"
+	stageUpdating    = "Updating Bifrost from origin/main…"
+	stageRebuilding  = "Rebuilding Bifrost…"
+	stageRestarting  = "Restarting Bifrost…"
+)
 
 type controlUI struct {
 	configPath            string
 	logger                *log.Logger
 	token                 string
+	instanceID            string
 	logs                  *liveLogs
 	run                   func(context.Context) error
 	prManagerStatus       func() prmanager.Status
@@ -38,19 +44,22 @@ type controlUI struct {
 	setReviewComments     func(bool)
 	ciMonitoringEnabled   func() bool
 	setCIMonitoring       func(bool)
-	rebuild               func() error
+	rebuild               func(func(string)) error
 	restart               func()
 
 	mutex      sync.Mutex
 	active     bool
 	stopping   bool
 	rebuilding bool
+	restarting bool
 	lastError  string
+	stage      string
 	cancel     context.CancelFunc
 	done       chan struct{}
 }
 
 type controlUIStatus struct {
+	InstanceID            string           `json:"instance_id"`
 	Active                bool             `json:"active"`
 	Stopping              bool             `json:"stopping"`
 	LastError             string           `json:"last_error,omitempty"`
@@ -58,6 +67,7 @@ type controlUIStatus struct {
 	ReviewCommentsEnabled bool             `json:"review_comments_enabled"`
 	CIMonitoringEnabled   bool             `json:"ci_monitoring_enabled"`
 	Rebuilding            bool             `json:"rebuilding"`
+	Stage                 string           `json:"stage,omitempty"`
 }
 
 type reviewCommentsControl struct {
@@ -204,6 +214,10 @@ func runUI(ctx context.Context, configPath string, terminal io.Writer) error {
 	if err != nil {
 		return err
 	}
+	instanceID, err := newControlToken()
+	if err != nil {
+		return err
+	}
 	manager := newPRManager(runtimeConfig, logger)
 	reviewComments := newReviewCommentsControl()
 	ciMonitoring := newCIMonitoringControl(runtimeConfig.MonitorCI)
@@ -220,6 +234,7 @@ func runUI(ctx context.Context, configPath string, terminal io.Writer) error {
 		configPath:            configPath,
 		logger:                logger,
 		token:                 token,
+		instanceID:            instanceID,
 		logs:                  logs,
 		prManagerStatus:       manager.Status,
 		activatePRManager:     manager.Activate,
@@ -229,8 +244,8 @@ func runUI(ctx context.Context, configPath string, terminal io.Writer) error {
 		setReviewComments:     reviewComments.SetEnabled,
 		ciMonitoringEnabled:   ciMonitoring.Enabled,
 		setCIMonitoring:       ciMonitoring.SetEnabled,
-		rebuild: func() error {
-			return updateAndRebuildInstalledBinary(workingDirectory, executablePath)
+		rebuild: func(progress func(string)) error {
+			return updateAndRebuildInstalledBinary(workingDirectory, executablePath, progress)
 		},
 		restart: func() {
 			select {
@@ -262,7 +277,7 @@ func runUI(ctx context.Context, configPath string, terminal io.Writer) error {
 		logger.Print("bifrost restart requested")
 		ui.deactivate()
 		<-ui.finished()
-		if err := server.Shutdown(context.Background()); err != nil {
+		if err := server.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
 		return errRestartRequested
@@ -337,7 +352,7 @@ func (ui *controlUI) finished() <-chan struct{} {
 func (ui *controlUI) status() controlUIStatus {
 	ui.mutex.Lock()
 	defer ui.mutex.Unlock()
-	status := controlUIStatus{Active: ui.active, Stopping: ui.stopping, Rebuilding: ui.rebuilding, LastError: ui.lastError}
+	status := controlUIStatus{InstanceID: ui.instanceID, Active: ui.active, Stopping: ui.stopping, Rebuilding: ui.rebuilding, LastError: ui.lastError, Stage: ui.stage}
 	status.PRManager = ui.prManagerStatus()
 	status.ReviewCommentsEnabled = ui.reviewCommentsEnabled()
 	status.CIMonitoringEnabled = ui.ciMonitoringEnabled()
@@ -367,7 +382,7 @@ func (ui *controlUI) handler() http.Handler {
 
 func (ui *controlUI) handlePage(writer http.ResponseWriter, _ *http.Request) {
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = fmt.Fprintf(writer, controlUIPage, html.EscapeString(ui.configPath), ui.token)
+	_, _ = fmt.Fprintf(writer, controlUIPage, html.EscapeString(ui.configPath), ui.token, ui.instanceID)
 }
 
 func (ui *controlUI) handleStatus(writer http.ResponseWriter, _ *http.Request) {
@@ -432,6 +447,10 @@ func (ui *controlUI) handleRestart(writer http.ResponseWriter, request *http.Req
 	if !ui.authorized(writer, request) {
 		return
 	}
+	if !ui.requestRestart() {
+		http.Error(writer, "Bifrost lifecycle operation already in progress", http.StatusConflict)
+		return
+	}
 	writeJSON(writer, ui.status())
 	ui.restart()
 }
@@ -440,41 +459,83 @@ func (ui *controlUI) handleRebuildRestart(writer http.ResponseWriter, request *h
 	if !ui.authorized(writer, request) {
 		return
 	}
-	ui.rebuildAndRestart()
+	if !ui.rebuildAndRestart() {
+		http.Error(writer, "Bifrost lifecycle operation already in progress", http.StatusConflict)
+		return
+	}
 	writeJSON(writer, ui.status())
 }
 
-func (ui *controlUI) rebuildAndRestart() {
+func (ui *controlUI) rebuildAndRestart() bool {
 	ui.mutex.Lock()
-	if ui.rebuilding || ui.stopping {
+	if ui.rebuilding || ui.stopping || ui.restarting {
 		ui.mutex.Unlock()
-		return
+		return false
 	}
 	ui.rebuilding = true
 	ui.lastError = ""
+	ui.stage = stageUpdating
 	rebuild := ui.rebuild
 	ui.mutex.Unlock()
 	go func() {
 		ui.logger.Print("Bifrost update and rebuild requested")
-		if err := rebuild(); err != nil {
+		if err := rebuild(ui.setStage); err != nil {
 			ui.mutex.Lock()
 			ui.rebuilding = false
 			ui.lastError = err.Error()
+			ui.stage = ""
 			ui.mutex.Unlock()
 			ui.logger.Printf("Bifrost update and rebuild failed: %v", err)
 			return
 		}
 		ui.logger.Print("Bifrost update and rebuild succeeded; restarting")
-		ui.restart()
+		if ui.requestRestartAfterRebuild() {
+			ui.restart()
+		}
 	}()
+	return true
 }
 
-func updateAndRebuildInstalledBinary(workingDirectory, executablePath string) error {
+func (ui *controlUI) requestRestart() bool {
+	ui.mutex.Lock()
+	defer ui.mutex.Unlock()
+	if ui.rebuilding || ui.stopping || ui.restarting {
+		return false
+	}
+	ui.restarting = true
+	ui.stage = stageRestarting
+	return true
+}
+
+func (ui *controlUI) requestRestartAfterRebuild() bool {
+	ui.mutex.Lock()
+	defer ui.mutex.Unlock()
+	if ui.stopping || ui.restarting {
+		return false
+	}
+	ui.restarting = true
+	ui.stage = stageRestarting
+	return true
+}
+
+func (ui *controlUI) setStage(stage string) {
+	ui.mutex.Lock()
+	defer ui.mutex.Unlock()
+	ui.stage = stage
+}
+
+func updateAndRebuildInstalledBinary(workingDirectory, executablePath string, progress func(string)) error {
+	if progress != nil {
+		progress(stageUpdating)
+	}
 	update := exec.Command("git", "pull", "--ff-only", "origin", "main")
 	update.Dir = workingDirectory
 	output, err := update.CombinedOutput()
 	if err != nil {
 		return commandFailure("update Bifrost checkout", err, output)
+	}
+	if progress != nil {
+		progress(stageRebuilding)
 	}
 	command := exec.Command("go", "build", "-o", executablePath, "./cmd/bifrost")
 	command.Dir = workingDirectory
@@ -598,4 +659,4 @@ const controlUIPage = `<!doctype html>
 body{background:#10131a;color:#e8edf5;font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:1000px;margin:40px auto;padding:0 20px}h1{margin-bottom:6px}.muted{color:#a7b0bf}button{border:0;border-radius:6px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;margin-right:8px}#activate{background:#2fbd78;color:#062515}#deactivate{background:#e36363;color:#310606}#restart{background:#e5ad4c;color:#332000}#rebuild{background:#67a3ff;color:#071d43}pre{overflow:auto;background:#181d27;border:1px solid #2a3240;border-radius:8px;padding:14px;white-space:pre-wrap;word-break:break-word}#status{font-weight:700}#error{color:#ff9b9b}.section{margin-top:30px}.section summary{cursor:pointer;font-size:1.25em;font-weight:700}</style></head>
 <body><h1>Bifrost</h1><div class="muted">%s</div><p>Status: <span id="status">Loading…</span> <span id="error"></span></p><p><button id="activate">Activate</button><button id="deactivate">Deactivate</button><button id="restart">Restart Bifrost</button><button id="rebuild">Update, rebuild &amp; restart</button></p><p>Review-comment follow-ups: <span id="review-comments-status">Loading…</span></p><p><button id="review-comments-activate">Enable review comments</button><button id="review-comments-deactivate">Disable review comments</button></p><p>CI-failure follow-ups: <span id="ci-monitoring-status">Loading…</span></p><p><button id="ci-monitoring-activate">Enable CI monitoring</button><button id="ci-monitoring-deactivate">Disable CI monitoring</button></p><p>PR Manager: <span id="pr-manager-status">Loading…</span> <span id="pr-manager-error"></span></p><p><button id="pr-manager-activate">Enable PR Manager</button><button id="pr-manager-deactivate">Disable PR Manager</button></p><p><label><input id="pr-manager-auto-reply" type="checkbox"> Post PR Manager review comments automatically</label><br><span class="muted">Off keeps the review task waiting for your approval.</span></p>
 <details class="section" open><summary>Live activity</summary><pre id="logs"></pre></details><details class="section" open><summary>Config</summary><pre id="config">Loading…</pre></details>
-<script>const token=%q,logs=document.querySelector('#logs'),autoReply=document.querySelector('#pr-manager-auto-reply');function append(line){logs.textContent+=line;logs.scrollTop=logs.scrollHeight}async function state(){let s=await fetch('/api/status').then(r=>r.json()),text=s.rebuilding?'Updating & rebuilding…':s.stopping?'Stopping…':s.active?'Active':'Inactive',pm=s.pr_manager,review=s.review_comments_enabled,ci=s.ci_monitoring_enabled;document.querySelector('#status').textContent=text;document.querySelector('#error').textContent=s.last_error?' — '+s.last_error:'';document.querySelector('#activate').disabled=s.active||s.stopping||s.rebuilding;document.querySelector('#deactivate').disabled=!s.active||s.stopping||s.rebuilding;document.querySelector('#restart').disabled=s.stopping||s.rebuilding;document.querySelector('#rebuild').disabled=s.stopping||s.rebuilding;document.querySelector('#review-comments-status').textContent=review?'Active':'Inactive';document.querySelector('#review-comments-activate').disabled=review||s.rebuilding;document.querySelector('#review-comments-deactivate').disabled=!review||s.rebuilding;document.querySelector('#ci-monitoring-status').textContent=ci?'Active':'Inactive';document.querySelector('#ci-monitoring-activate').disabled=ci||s.rebuilding;document.querySelector('#ci-monitoring-deactivate').disabled=!ci||s.rebuilding;document.querySelector('#pr-manager-status').textContent=pm.last_error?'Error':pm.running?'Polling':pm.enabled?'Waiting':'Inactive';document.querySelector('#pr-manager-error').textContent=pm.last_error?' — '+pm.last_error:'';document.querySelector('#pr-manager-activate').disabled=!s.active||s.stopping||s.rebuilding||pm.running;document.querySelector('#pr-manager-deactivate').disabled=!pm.enabled||s.rebuilding}async function loadConfig(){let v=await fetch('/api/config').then(r=>r.json());document.querySelector('#config').textContent=JSON.stringify(v,null,2);autoReply.checked=!!(v.pr_manager&&v.pr_manager.auto_reply)}async function action(path){await fetch(path,{method:'POST',headers:{'X-Bifrost-Token':token}});state()}async function updateAutoReply(){let r=await fetch('/api/config/pr-manager/auto-reply',{method:'POST',headers:{'X-Bifrost-Token':token,'Content-Type':'application/json'},body:JSON.stringify({auto_reply:autoReply.checked})});if(!r.ok){await loadConfig();return}await loadConfig()}fetch('/api/logs').then(r=>r.json()).then(v=>v.lines.forEach(append));loadConfig();new EventSource('/api/logs/stream').onmessage=e=>append(JSON.parse(e.data));document.querySelector('#activate').onclick=()=>action('/api/activate');document.querySelector('#deactivate').onclick=()=>action('/api/deactivate');document.querySelector('#restart').onclick=()=>action('/api/restart');document.querySelector('#rebuild').onclick=()=>action('/api/rebuild-restart');document.querySelector('#review-comments-activate').onclick=()=>action('/api/review-comments/activate');document.querySelector('#review-comments-deactivate').onclick=()=>action('/api/review-comments/deactivate');document.querySelector('#ci-monitoring-activate').onclick=()=>action('/api/ci-monitoring/activate');document.querySelector('#ci-monitoring-deactivate').onclick=()=>action('/api/ci-monitoring/deactivate');document.querySelector('#pr-manager-activate').onclick=()=>action('/api/pr-manager/activate');document.querySelector('#pr-manager-deactivate').onclick=()=>action('/api/pr-manager/deactivate');autoReply.onchange=updateAutoReply;state();setInterval(state,1000)</script></body></html>`
+<script>const token=%q,instanceID=%q,logs=document.querySelector('#logs'),autoReply=document.querySelector('#pr-manager-auto-reply');let reconnecting=false;function append(line){logs.textContent+=line;logs.scrollTop=logs.scrollHeight}function reconnect(){reconnecting=true;document.querySelector('#status').textContent='Reconnecting to Bifrost…';document.querySelector('#error').textContent='';document.querySelectorAll('button').forEach(button=>button.disabled=true)}async function state(){try{let r=await fetch('/api/status');if(!r.ok)throw new Error('status unavailable');let s=await r.json();if(s.instance_id!==instanceID||reconnecting){location.reload();return}let text=s.stage||(s.stopping?'Stopping Bifrost…':s.active?'Bifrost is online':'Bifrost is inactive'),busy=!!s.stage||s.stopping||s.rebuilding,pm=s.pr_manager,review=s.review_comments_enabled,ci=s.ci_monitoring_enabled;document.querySelector('#status').textContent=text;document.querySelector('#error').textContent=s.last_error?' — '+s.last_error:'';document.querySelector('#activate').disabled=s.active||busy;document.querySelector('#deactivate').disabled=!s.active||busy;document.querySelector('#restart').disabled=busy;document.querySelector('#rebuild').disabled=busy;document.querySelector('#review-comments-status').textContent=review?'Active':'Inactive';document.querySelector('#review-comments-activate').disabled=review||busy;document.querySelector('#review-comments-deactivate').disabled=!review||busy;document.querySelector('#ci-monitoring-status').textContent=ci?'Active':'Inactive';document.querySelector('#ci-monitoring-activate').disabled=ci||busy;document.querySelector('#ci-monitoring-deactivate').disabled=!ci||busy;document.querySelector('#pr-manager-status').textContent=pm.last_error?'Error':pm.running?'Polling':pm.enabled?'Waiting':'Inactive';document.querySelector('#pr-manager-error').textContent=pm.last_error?' — '+pm.last_error:'';document.querySelector('#pr-manager-activate').disabled=!s.active||busy||pm.running;document.querySelector('#pr-manager-deactivate').disabled=!pm.enabled||busy}catch(_){reconnect()}}async function loadConfig(){let v=await fetch('/api/config').then(r=>r.json());document.querySelector('#config').textContent=JSON.stringify(v,null,2);autoReply.checked=!!(v.pr_manager&&v.pr_manager.auto_reply)}async function action(path,stage){document.querySelector('#status').textContent=stage;try{let r=await fetch(path,{method:'POST',headers:{'X-Bifrost-Token':token}});if(!r.ok){document.querySelector('#error').textContent=' — '+await r.text();state();return}state()}catch(_){reconnect()}}async function updateAutoReply(){let r=await fetch('/api/config/pr-manager/auto-reply',{method:'POST',headers:{'X-Bifrost-Token':token,'Content-Type':'application/json'},body:JSON.stringify({auto_reply:autoReply.checked})});if(!r.ok){await loadConfig();return}await loadConfig()}fetch('/api/logs').then(r=>r.json()).then(v=>v.lines.forEach(append));loadConfig();new EventSource('/api/logs/stream').onmessage=e=>append(JSON.parse(e.data));document.querySelector('#activate').onclick=()=>action('/api/activate','Starting Bifrost…');document.querySelector('#deactivate').onclick=()=>action('/api/deactivate','Stopping Bifrost…');document.querySelector('#restart').onclick=()=>action('/api/restart','Restarting Bifrost…');document.querySelector('#rebuild').onclick=()=>action('/api/rebuild-restart','Updating Bifrost from origin/main…');document.querySelector('#review-comments-activate').onclick=()=>action('/api/review-comments/activate','Enabling review comments…');document.querySelector('#review-comments-deactivate').onclick=()=>action('/api/review-comments/deactivate','Disabling review comments…');document.querySelector('#ci-monitoring-activate').onclick=()=>action('/api/ci-monitoring/activate','Enabling CI monitoring…');document.querySelector('#ci-monitoring-deactivate').onclick=()=>action('/api/ci-monitoring/deactivate','Disabling CI monitoring…');document.querySelector('#pr-manager-activate').onclick=()=>action('/api/pr-manager/activate','Enabling PR Manager…');document.querySelector('#pr-manager-deactivate').onclick=()=>action('/api/pr-manager/deactivate','Disabling PR Manager…');autoReply.onchange=updateAutoReply;state();setInterval(state,1000)</script></body></html>`

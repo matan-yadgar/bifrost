@@ -44,11 +44,26 @@ func main() {
 		err = runDaemon(ctx, *configPath, *runOnce, os.Stderr)
 	}
 	if errors.Is(err, errRestartRequested) {
+		if err := restartUI(*configPath); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
+}
+
+func restartUI(configPath string) error {
+	executablePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("get Bifrost executable path for restart: %w", err)
+	}
+	return syscall.Exec(executablePath, restartUIArguments(executablePath, configPath), os.Environ())
+}
+
+func restartUIArguments(executablePath, configPath string) []string {
+	return []string{executablePath, "-config", configPath, "-ui"}
 }
 
 func runDaemon(ctx context.Context, configPath string, runOnce bool, terminal io.Writer) error {
